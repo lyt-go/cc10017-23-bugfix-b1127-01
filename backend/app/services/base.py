@@ -1,6 +1,7 @@
 """模块服务基类：共享查询、登记、动作和统计骨架，业务差异留在各模块文件。"""
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from app.store import store
@@ -13,7 +14,14 @@ class BaseModuleService:
     REQUIRED_FIELDS: list[str] = []
     STATUS_ORDER: list[str] = []
     ACTION_RULES: dict[str, str] = {}
+    # 动作允许的前置状态集合；缺省不限制，保持各模块既有行为。
+    ACTION_GUARDS: dict[str, set[str]] = {}
     NEGATIVE_ACTIONS: list[str] = []
+
+    def __init__(self) -> None:
+        # 状态检查与落笔必须在同一把锁内完成，避免并发动作
+        # （如同一轮审查两人同时签署）产生多个正式结果。
+        self._lock = threading.Lock()
 
     def list_entries(
         self,
@@ -59,17 +67,37 @@ class BaseModuleService:
         rows.append(entry)
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(
+        self, entry_id: int, action: str, remark: str | None = None
+    ) -> tuple[dict[str, Any] | None, str, bool]:
         entry = store.find(self.MODULE, entry_id)
         if entry is None:
-            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+            return None, f"{self.ENTITY} {entry_id} 不存在或已归档", False
         target = self.ACTION_RULES.get(action)
         if target is None:
-            return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
-        entry["status"] = target
-        entry["pending"] = target != self.STATUS_ORDER[-1]
-        entry["abnormal"] = action in self.NEGATIVE_ACTIONS
-        return entry, f"{self.ENTITY}已{action}"
+            return None, f"动作「{action}」不属于{self.MODULE}可执行范围", False
+        with self._lock:
+            rejection = self.check_guard(entry, action)
+            if rejection is not None:
+                return entry, rejection, False
+            self.apply_side_effects(entry, action, remark)
+            entry["status"] = target
+            entry["pending"] = target != self.STATUS_ORDER[-1]
+            entry["abnormal"] = action in self.NEGATIVE_ACTIONS
+        return entry, f"{self.ENTITY}已{action}", True
+
+    def check_guard(self, entry: dict[str, Any], action: str) -> str | None:
+        """返回拒绝原因；None 表示允许执行。默认按 ACTION_GUARDS 检查前置状态。"""
+        allowed = self.ACTION_GUARDS.get(action)
+        if allowed is not None and entry.get("status") not in allowed:
+            return (
+                f"{self.ENTITY}当前状态为「{entry.get('status')}」，"
+                f"不能执行「{action}」（需处于：{'、'.join(sorted(allowed))}）"
+            )
+        return None
+
+    def apply_side_effects(self, entry: dict[str, Any], action: str, remark: str | None) -> None:
+        """状态落笔前的领域副作用（受理快照、签署留痕等），默认无。"""
 
     def domain_snapshot(self) -> dict[str, Any]:
         """返回本模块的状态统计与业务对象，供其他模块读取。"""
